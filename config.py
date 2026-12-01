@@ -171,6 +171,7 @@ STATUS_JSON = DATA_DIR / "status.json"
 DISCUSSION_JSON = DATA_DIR / "discussion.json"
 SCHEDULE_JSON = CALENDARS_DIR / "schedule.json"
 HOMEWORK_ICS = CALENDARS_DIR / "homework.ics"
+HOMEWORK_PUBLIC_JSON = CALENDARS_DIR / "homework.json"
 
 
 def check() -> None:

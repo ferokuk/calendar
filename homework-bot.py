@@ -801,8 +801,27 @@ def generate_ics(homework: dict):
 
     config.HOMEWORK_ICS.parent.mkdir(parents=True, exist_ok=True)
     ruz_schedule.write_atomic(config.HOMEWORK_ICS, "\r\n".join(lines))
+    export_public_json(homework)
     log.info("homework.ics обновлён: заданий — %d, контрольных — %d",
              len(homework) - controls, controls)
+
+
+PUBLIC_JSON_FIELDS = ("subject", "description", "deadline", "start", "end", "location")
+
+
+def export_public_json(homework: dict) -> None:
+    """
+    Пишет homework.json рядом с календарями — для виджета на телефоне.
+    Только то, что и так видно в .ics: без chat_id и служебных полей.
+    """
+    items = [
+        {"kind": "control" if is_control(hw) else "homework",
+         **{field: hw.get(field) for field in PUBLIC_JSON_FIELDS}}
+        for hw in sorted(homework.values(),
+                         key=lambda hw: (hw["deadline"], hw.get("start") or ""))
+    ]
+    ruz_schedule.write_atomic(config.HOMEWORK_PUBLIC_JSON,
+                              json.dumps(items, ensure_ascii=False))
 
 
 # ── Реакции ────────────────────────────────────────────────

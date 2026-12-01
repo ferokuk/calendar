@@ -1,5 +1,7 @@
 """Календари домашки и контрольных."""
 
+import json
+
 from conftest import CHANNEL_ID, bot
 
 import config
@@ -55,3 +57,22 @@ def test_all_day_control_reminds_at_morning_before(paths):
     assert "DTSTART;VALUE=DATE:20261031" in ics
     assert "DTEND;VALUE=DATE:20261101" in ics
     assert "TRIGGER:-PT15H" in ics
+
+
+def test_public_json_has_only_widget_fields_sorted_by_deadline(paths):
+    bot.generate_ics({"11": CONTROL, "10": HOMEWORK, "12": ALL_DAY_CONTROL})
+
+    items = json.loads(config.HOMEWORK_PUBLIC_JSON.read_text(encoding="utf-8"))
+    assert [(i["kind"], i["deadline"]) for i in items] == [
+        ("homework", "2026-10-29"), ("control", "2026-10-29"), ("control", "2026-10-31"),
+    ]
+    assert items[1]["start"] == "18:55" and items[1]["end"] == "20:25"
+    assert items[1]["location"].startswith("В4/ауд.2117")
+    assert all(set(i) == {"kind", "subject", "description", "deadline",
+                          "start", "end", "location"} for i in items)
+
+
+def test_public_json_is_empty_list_without_homework(paths):
+    bot.generate_ics({})
+
+    assert json.loads(config.HOMEWORK_PUBLIC_JSON.read_text(encoding="utf-8")) == []
