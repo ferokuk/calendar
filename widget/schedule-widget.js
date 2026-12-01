@@ -13,6 +13,7 @@
 // Что показывает: ближайший день с парами (одинаковые пары подряд склеены в один
 // блок), под ним ближайшие дедлайны, а если осталось место — следующие дни.
 // Тап по паре, дню или дедлайну открывает подробности: пары этого дня и что сдать.
+// Кнопки ‹ › листают недели в большом виджете и дни в среднем (нужна iOS 17 или новее).
 
 // ───────────── Настройки ─────────────
 const CONFIG = {
@@ -60,9 +61,16 @@ async function loadJson(name) {
   return await request.loadJSON();
 }
 
-async function loadData() {
+// cacheFirst — нажатие кнопки в виджете: отвечать надо сразу, без сети.
+async function loadData(cacheFirst) {
   const fm = FileManager.local();
   const cachePath = fm.joinPath(fm.documentsDirectory(), CACHE_FILE);
+  if (cacheFirst) {
+    try {
+      const cached = JSON.parse(fm.readString(cachePath));
+      return { schedule: cached.schedule, homework: cached.homework, stale: false };
+    } catch (e) {}
+  }
   try {
     const schedule = await loadJson("schedule.json");
     if (!Array.isArray(schedule)) throw new Error("unexpected response");
@@ -126,31 +134,42 @@ function pickDay(schedule, now) {
   return null;
 }
 
-// Один предмет в одной аудитории двумя парами подряд — это один блок «18:55 до 22:00».
+// Параллельные подгруппы одного занятия — это один слот с несколькими аудиториями.
+// Одинаковые слоты подряд склеиваются в один блок «18:55 до 22:00».
 function mergeLessons(lessons) {
-  const blocks = [];
+  const slots = [];
   for (const lesson of lessons) {
-    const prev = blocks.find((b) => {
-      if (!b.end || normalize(b.discipline) !== normalize(lesson.discipline)) return false;
-      if (b.kindOfWork !== lesson.kindOfWork || b.auditorium !== lesson.auditorium) return false;
-      const gap = minutes(lesson.beginLesson) - minutes(b.end);
-      return gap >= 0 && gap <= 20;
-    });
-    if (prev) {
-      prev.end = lesson.endLesson || null;
-      prev.count++;
+    const end = lesson.endLesson || null;
+    const same = slots.find((slot) => slot.begin === lesson.beginLesson && slot.end === end
+      && slot.kindOfWork === lesson.kindOfWork
+      && normalize(slot.discipline) === normalize(lesson.discipline));
+    if (same) {
+      if (lesson.auditorium && !same.rooms.includes(lesson.auditorium)) same.rooms.push(lesson.auditorium);
     } else {
-      blocks.push({
+      slots.push({
         discipline: lesson.discipline,
         date: lesson.date,
         kindOfWork: lesson.kindOfWork,
-        auditorium: lesson.auditorium,
+        rooms: lesson.auditorium ? [lesson.auditorium] : [],
         begin: lesson.beginLesson,
-        end: lesson.endLesson || null,
-        count: 1,
-        state: "upcoming",
-        items: [],
+        end,
       });
+    }
+  }
+
+  const blocks = [];
+  for (const slot of slots) {
+    const prev = blocks.find((block) => {
+      if (!block.end || normalize(block.discipline) !== normalize(slot.discipline)) return false;
+      if (block.kindOfWork !== slot.kindOfWork || block.rooms.join() !== slot.rooms.join()) return false;
+      const gap = minutes(slot.begin) - minutes(block.end);
+      return gap >= 0 && gap <= 20;
+    });
+    if (prev) {
+      prev.end = slot.end;
+      prev.count++;
+    } else {
+      blocks.push({ ...slot, count: 1, state: "upcoming", items: [] });
     }
   }
   return blocks;
@@ -183,6 +202,15 @@ function pairsWord(n) {
 // «В4/ауд.3410(кк)» → «В4/3410»
 const roomLabel = (auditorium) => (auditorium || "").replace(/ауд\.\s*/i, "").replace(/\s*\(кк\)/i, "").trim();
 
+// Аудитории блока одной строкой: «В4/2428, 2430, 2417».
+function roomsLabel(rooms) {
+  const labels = rooms.map(roomLabel).filter(Boolean);
+  if (labels.length < 2) return labels[0] || "";
+  const prefix = `${labels[0].split("/")[0]}/`;
+  if (!labels.every((label) => label.startsWith(prefix))) return labels.join(", ");
+  return prefix + labels.map((label) => label.slice(prefix.length)).join(", ");
+}
+
 // Ссылки в виджете не нажимаются и съедают строку.
 const cleanText = (s) => (s || "").replace(/https?:\/\/\S+/g, "").replace(/\s+/g, " ").trim();
 
@@ -190,6 +218,7 @@ function dayTitle(day, offset, short) {
   const weekday = (short ? WEEKDAYS : WEEKDAYS_FULL)[day.getDay()];
   if (offset === 0) return `Сегодня, ${weekday}`;
   if (offset === 1) return `Завтра, ${weekday}`;
+  if (offset === -1) return `Вчера, ${weekday}`;
   return capitalize(short ? `${weekday}, ${day.getDate()} ${MONTHS[day.getMonth()]}` : weekday);
 }
 
@@ -218,8 +247,13 @@ function itemLead(item) {
 
 // Домашка, у которой дедлайн в выбранный день, привязывается к блоку этого предмета.
 // Остальное уходит в список дедлайнов.
-function buildModel(schedule, homework, now) {
-  const picked = pickDay(schedule, now);
+function buildModel(schedule, homework, now, dayIso) {
+  let picked = pickDay(schedule, now);
+  if (dayIso) {
+    const day = parseIso(dayIso);
+    const offset = Math.round((day - parseIso(isoDate(now))) / 86400000);
+    picked = { day, iso: dayIso, lessons: lessonsOn(schedule, dayIso), offset };
+  }
   const todayIso = isoDate(now);
   const nowHm = hhmm(now);
   const upcoming = homework
@@ -265,6 +299,71 @@ function nextRefresh(model, now) {
   return at;
 }
 
+// ───────────── Навигация ─────────────
+// Кнопки виджета запускают скрипт с args.widgetAction. Выбранный день (средний виджет)
+// или неделя (большой) хранятся в файле и через STATE_MINUTES сбрасываются сами.
+const STATE_FILE = "schedule-widget-state.json";
+const STATE_MINUTES = 15;
+
+const addDays = (date, n) => new Date(date.getFullYear(), date.getMonth(), date.getDate() + n);
+const weekStart = (date) => addDays(date, -((date.getDay() + 6) % 7));
+const isLarge = (family) => family === "large" || family === "extraLarge";
+
+function lessonDays(schedule) {
+  const days = schedule
+    .filter((l) => l.beginLesson && (!CONFIG.group || !l.group || l.group.includes(CONFIG.group)))
+    .map((l) => l.date);
+  return [...new Set(days)].sort();
+}
+
+function readStates() {
+  const fm = FileManager.local();
+  const path = fm.joinPath(fm.documentsDirectory(), STATE_FILE);
+  try {
+    return JSON.parse(fm.readString(path)) || {};
+  } catch (e) {
+    return {};
+  }
+}
+
+function readState(family, now) {
+  const saved = readStates()[family];
+  return saved && now.getTime() - saved.at < STATE_MINUTES * 60000 ? saved : null;
+}
+
+function writeState(family, anchor, now) {
+  const fm = FileManager.local();
+  const states = readStates();
+  if (anchor) states[family] = { anchor, at: now.getTime() };
+  else delete states[family];
+  fm.writeString(fm.joinPath(fm.documentsDirectory(), STATE_FILE), JSON.stringify(states));
+}
+
+function applyAction(id, family, schedule, now) {
+  if (id === "reset") return writeState(family, null, now);
+  const step = id === "next" ? 1 : id === "prev" ? -1 : 0;
+  if (!step) return;
+  const auto = pickDay(schedule, now);
+  const autoDay = auto ? auto.day : now;
+  const saved = readState(family, now);
+  const days = lessonDays(schedule);
+  let target = null;
+  let home = null;
+  if (isLarge(family)) {
+    home = isoDate(weekStart(autoDay));
+    const monday = addDays(parseIso(saved ? saved.anchor : home), 7 * step);
+    const sunday = isoDate(addDays(monday, 6));
+    const reachable = step > 0 ? days.some((d) => d >= isoDate(monday)) : days.some((d) => d <= sunday);
+    if (reachable) target = isoDate(monday);
+  } else {
+    home = isoDate(autoDay);
+    const base = saved ? saved.anchor : home;
+    target = step > 0 ? days.find((d) => d > base) : [...days].reverse().find((d) => d < base);
+  }
+  // Вернулись туда, где виджет стоит сам, — навигация выключается.
+  if (target) writeState(family, target === home ? null : target, now);
+}
+
 // ───────────── Отрисовка ─────────────
 const PAD = { v: 14, h: 16 };
 const GAP = 10;
@@ -276,6 +375,7 @@ const ROW_GAP = 3;
 const FLEX = 8;
 const SECTION = FLEX + 7;
 const BADGE = 15.2;
+const NAV = 22;
 const DIM = 0.62;
 const FAINT = 0.36;
 
@@ -339,9 +439,9 @@ function wrapLines(text, width, fontSize, maxLines) {
   return lines;
 }
 
-function addWrapped(parent, text, font, size, color, width, maxLines) {
+function addWrapped(parent, text, font, size, color, width, maxLines, scale) {
   for (const line of wrapLines(text, width, size, maxLines)) {
-    addText(parent, line, font, color).minimumScaleFactor = 0.8;
+    addText(parent, line, font, color).minimumScaleFactor = scale || 0.8;
   }
 }
 
@@ -414,7 +514,7 @@ function addBlock(parent, block, density, withNotes, width) {
   const main = ink(ended ? FAINT : 1);
   const soft = ink(ended ? FAINT : DIM);
   const mark = accent(ended ? FAINT : 1);
-  const room = roomLabel(block.auditorium);
+  const room = roomsLabel(block.rooms);
   const url = tapUrl(block.date, block.begin);
 
   if (density === "tight") {
@@ -451,7 +551,7 @@ function addBlock(parent, block, density, withNotes, width) {
   if (block.items.length && !withNotes) {
     const more = block.items.length > 1 ? `, ещё ${block.items.length - 1}` : "";
     addText(meta, itemNote(block.items[0]) + more, Font.mediumSystemFont(SMALL), mark);
-  } else if (block.count > 1) {
+  } else if (block.count > 1 && block.rooms.length < 2) {
     addText(meta, `${block.count} ${pairsWord(block.count)}`, Font.regularSystemFont(SMALL), soft);
   }
   meta.addSpacer();
@@ -464,12 +564,38 @@ function addBlock(parent, block, density, withNotes, width) {
   }
 }
 
-function addHeader(widget, title, aside, size) {
-  const header = widget.addStack();
-  header.bottomAlignContent();
-  addText(header, title, Font.semiboldSystemFont(size), ink());
-  header.addSpacer();
-  if (aside) addText(header, aside, Font.regularSystemFont(SMALL), ink(DIM));
+function addNavButton(bar, label, id, title, enabled) {
+  // id кнопки — «семейство:действие», его разбирает запуск внизу файла.
+  const wide = label.length > 1;
+  const button = bar.addStack();
+  button.centerAlignContent();
+  button.cornerRadius = 8;
+  button.backgroundColor = ink(enabled ? 0.13 : 0.05);
+  button.size = new Size(wide ? 0 : 30, NAV);
+  button.setPadding(0, wide ? 9 : 0, wide ? 0 : 2, wide ? 9 : 0);
+  const font = wide ? Font.mediumSystemFont(SMALL) : Font.semiboldSystemFont(17);
+  addText(button, label, font, ink(enabled ? 1 : FAINT));
+  // В старых версиях Scriptable кнопок нет: виджет должен рисоваться и без них.
+  if (enabled && typeof button.setAction === "function") button.setAction(title, { id });
+}
+
+// Шапка: заголовок, подпись и кнопки. nav = { family, navigated, prev, next }.
+function addNav(widget, title, aside, size, nav) {
+  const bar = widget.addStack();
+  bar.centerAlignContent();
+  addText(bar, title, Font.semiboldSystemFont(size), ink());
+  if (aside) {
+    bar.addSpacer(8);
+    addText(bar, aside, Font.regularSystemFont(SMALL), ink(DIM));
+  }
+  bar.addSpacer();
+  if (nav.navigated) {
+    addNavButton(bar, "сегодня", `${nav.family}:reset`, "К ближайшим парам", true);
+    bar.addSpacer(6);
+  }
+  addNavButton(bar, "‹", `${nav.family}:prev`, "Назад", nav.prev);
+  bar.addSpacer(6);
+  addNavButton(bar, "›", `${nav.family}:next`, "Вперёд", nav.next);
 }
 
 function addDivider(widget) {
@@ -493,13 +619,13 @@ function addDeadline(widget, item, now, whenWidth, hiddenCount) {
 }
 
 // Высота дня в подробном виде: название предмета переносится на вторую строку.
-function nextDayHeight(next, whatWidth) {
-  const lines = wrapLines(next.blocks[0].discipline, whatWidth, 13, 2).length;
+function nextDayHeight(next, whatWidth, maxLines) {
+  const lines = wrapLines(next.blocks[0].discipline, whatWidth, 13, maxLines || 2).length;
   return Math.max(lineHeight(SMALL) + lineHeight(13), lines * lineHeight(13) + BADGE);
 }
 
-// День из списка «дальше»: в большом виджете подробно, в среднем в одну строку.
-function addNextDay(widget, next, whenWidth, rich, whatWidth) {
+// День из списка: подробно (неделя в большом виджете) или в одну строку (средний).
+function addNextDay(widget, next, whenWidth, rich, whatWidth, maxLines) {
   const { day, blocks } = next;
   const first = blocks[0];
   const month = whenWidth > 70 ? ` ${MONTHS[day.getMonth()]}` : "";
@@ -528,14 +654,21 @@ function addNextDay(widget, next, whenWidth, rich, whatWidth) {
 
   const what = row.addStack();
   what.layoutVertically();
-  addWrapped(what, first.discipline, Font.semiboldSystemFont(13), 13, ink(), whatWidth, 2);
+  // В одну строку названия не ужимаются: иначе соседние дни выходят разного размера.
+  addWrapped(what, first.discipline, Font.semiboldSystemFont(13), 13, ink(), whatWidth, maxLines || 2, maxLines === 1 ? 1 : 0.9);
   const meta = what.addStack();
   meta.centerAlignContent();
   if (addKind(meta, first.kindOfWork, false)) meta.addSpacer(6);
-  const count = more || (first.count > 1 ? `${first.count} ${pairsWord(first.count)}` : "");
+  const pairs = first.count > 1 && first.rooms.length < 2 ? `${first.count} ${pairsWord(first.count)}` : "";
+  const count = more || pairs;
   if (count) addText(meta, count, Font.regularSystemFont(SMALL), ink(DIM));
   meta.addSpacer();
-  const room = roomLabel(first.auditorium);
+  const due = blocks.map((b) => (b.items || [])[0]).find(Boolean);
+  if (due) {
+    addText(meta, due.kind === "control" ? "кр" : "дз", Font.mediumSystemFont(SMALL), accent());
+    meta.addSpacer(6);
+  }
+  const room = roomsLabel(first.rooms);
   if (room) addText(meta, room, Font.mediumSystemFont(SMALL), ink(DIM));
 }
 
@@ -545,7 +678,7 @@ const rowsThatFit = (free, count, rowHeight, gap) =>
 
 // Дедлайны и следующие дни занимают то место, что осталось после пар.
 // Возвращает true, если хоть одна секция нарисована.
-function addSections(widget, data, model, now, free, whenWidth, large, width) {
+function addSections(widget, data, model, now, free, whenWidth) {
   const deadlineRows = rowsThatFit(free, Math.min(model.deadlines.length, CONFIG.maxDeadlines), ROW, ROW_GAP);
   if (deadlineRows) {
     free -= SECTION + deadlineRows * ROW + (deadlineRows - 1) * ROW_GAP;
@@ -559,24 +692,12 @@ function addSections(widget, data, model, now, free, whenWidth, large, width) {
 
   const afterOffset = model.picked ? model.picked.offset : -1;
   const days = upcomingDays(data.schedule, now, afterOffset, CONFIG.maxNextDays);
-  const whatWidth = width - whenWidth - GAP;
-  let richRows = 0;
-  if (large) {
-    let left = free - SECTION;
-    for (const next of days) {
-      const height = nextDayHeight(next, whatWidth) + (richRows ? FLEX : 0);
-      if (height > left) break;
-      left -= height;
-      richRows++;
-    }
-  }
-  const dayRows = richRows || rowsThatFit(free, days.length, Math.max(ROW, BADGE), ROW_GAP);
+  const dayRows = rowsThatFit(free, days.length, Math.max(ROW, BADGE), ROW_GAP);
   if (dayRows) {
     addDivider(widget);
     days.slice(0, dayRows).forEach((next, i) => {
-      if (i && richRows) widget.addSpacer();
-      else if (i) widget.addSpacer(ROW_GAP);
-      addNextDay(widget, next, whenWidth, richRows > 0, whatWidth);
+      if (i) widget.addSpacer(ROW_GAP);
+      addNextDay(widget, next, whenWidth, false);
     });
   }
   return deadlineRows + dayRows > 0;
@@ -598,7 +719,7 @@ function buildSmall(widget, model, width) {
   const footer = widget.addStack();
   footer.centerAlignContent();
   if (addKind(footer, block.kindOfWork, true)) footer.addSpacer(6);
-  addText(footer, roomLabel(block.auditorium), Font.mediumSystemFont(SMALL), ink(DIM));
+  addText(footer, roomsLabel(block.rooms), Font.mediumSystemFont(SMALL), ink(DIM)).minimumScaleFactor = 0.8;
   footer.addSpacer();
   if (block.items.length) {
     addText(footer, block.items[0].kind === "control" ? "кр" : "дз", Font.mediumSystemFont(SMALL), accent());
@@ -606,16 +727,144 @@ function buildSmall(widget, model, width) {
 }
 
 // Подбирает, сколько блоков и в каком виде помещается по высоте.
-function planBlocks(blocks, density, large, size, headerHeight) {
+function planBlocks(blocks, density, size, headerHeight) {
   let free = size.height - headerHeight;
   const shown = [];
   for (const block of blocks) {
-    const height = blockHeight(block, density, large, size.width) + (shown.length ? FLEX : 0);
+    const height = blockHeight(block, density, false, size.width) + (shown.length ? FLEX : 0);
     if (shown.length && height > free) break;
     shown.push(block);
     free -= height;
   }
   return { density, shown, free };
+}
+
+function weekTitle(monday) {
+  const sunday = addDays(monday, 6);
+  if (monday.getMonth() === sunday.getMonth()) {
+    return `${monday.getDate()}–${sunday.getDate()} ${MONTHS_FULL[sunday.getMonth()]}`;
+  }
+  return `${monday.getDate()} ${MONTHS[monday.getMonth()]} – ${sunday.getDate()} ${MONTHS[sunday.getMonth()]}`;
+}
+
+function weekAside(monday, now) {
+  const diff = Math.round((monday - weekStart(now)) / (7 * 86400000));
+  if (diff === 0) return "эта неделя";
+  if (diff === 1) return "следующая";
+  if (diff === -1) return "прошлая";
+  return diff > 0 ? `через ${diff} нед.` : `${-diff} нед. назад`;
+}
+
+// Большой виджет показывает неделю: ближайший день крупно, остальные дни списком,
+// внизу дедлайны. Кнопки листают недели.
+function buildWeek(widget, data, now, size, anchor) {
+  const auto = pickDay(data.schedule, now);
+  const todayIso = isoDate(now);
+  const monday = anchor ? parseIso(anchor) : weekStart(auto ? auto.day : now);
+  const mondayIso = isoDate(monday);
+  const sundayIso = isoDate(addDays(monday, 6));
+  const days = lessonDays(data.schedule);
+  const nav = {
+    family: "large",
+    navigated: !!anchor,
+    prev: days.some((d) => d < mondayIso),
+    next: days.some((d) => d > sundayIso),
+  };
+
+  let hero = null;
+  const entries = [];
+  const attached = new Set();
+  for (let i = 0; i < 7; i++) {
+    const iso = isoDate(addDays(monday, i));
+    // На текущей неделе прошедшие дни не занимают место.
+    if (!anchor && auto && iso < auto.iso) continue;
+    const model = buildModel(data.schedule, data.homework, now, iso);
+    if (!model.blocks.length) continue;
+    if (!anchor && auto && iso === auto.iso) {
+      hero = model;
+      model.blocks.forEach((b) => b.items.forEach((h) => attached.add(h)));
+    } else {
+      entries.push({ day: model.picked.day, blocks: model.blocks });
+    }
+  }
+
+  const sorted = data.homework
+    .filter((h) => h.deadline)
+    .sort((a, b) => a.deadline.localeCompare(b.deadline));
+  const from = mondayIso > todayIso ? mondayIso : todayIso;
+  const deadlines = sundayIso < todayIso
+    ? sorted.filter((h) => h.deadline >= mondayIso && h.deadline <= sundayIso)
+    : sorted.filter((h) => h.deadline >= from && !attached.has(h));
+
+  const heroDensity = hero && hero.blocks.length > 2 ? "regular" : "roomy";
+  const whenWidth = DENSITY[heroDensity].when;
+  const whatWidth = size.width - whenWidth - GAP;
+  let free = size.height - NAV - 10;
+  if (hero) {
+    free -= lineHeight(SMALL) + 4;
+    hero.blocks.forEach((block, i) => {
+      free -= blockHeight(block, heroDensity, true, size.width) + (i ? FLEX : 0);
+    });
+  }
+
+  // Дни недели рисуются настолько подробно, насколько хватает высоты,
+  // и так, чтобы осталось место хотя бы на один дедлайн.
+  const reserve = deadlines.length ? SECTION + ROW : 0;
+  const levels = [
+    { rich: true, lines: 2, gap: FLEX },
+    { rich: true, lines: 1, gap: FLEX },
+    { rich: false, lines: 1, gap: ROW_GAP },
+  ];
+  const heightOf = (entry, level) =>
+    (level.rich ? nextDayHeight(entry, whatWidth, level.lines) : Math.max(ROW, BADGE)) + level.gap;
+  const level = levels.find((l) => entries.reduce((sum, e) => sum + heightOf(e, l), 0) <= free - reserve)
+    || levels[2];
+  const shown = [];
+  for (const entry of entries) {
+    const height = heightOf(entry, level);
+    if (height > free - reserve) break;
+    free -= height;
+    shown.push(entry);
+  }
+
+  const aside = data.stale ? "нет сети" : weekAside(monday, now);
+  addNav(widget, weekTitle(monday), aside, 15, nav);
+  widget.addSpacer(10);
+  let flexible = false;
+  const flex = () => {
+    widget.addSpacer();
+    flexible = true;
+  };
+  if (hero) {
+    addText(widget, dayTitle(hero.picked.day, hero.picked.offset), Font.mediumSystemFont(SMALL), accent());
+    widget.addSpacer(4);
+    hero.blocks.forEach((block, i) => {
+      if (i) flex();
+      addBlock(widget, block, heroDensity, true, size.width);
+    });
+  }
+  if (!hero && !entries.length) {
+    addText(widget, "На этой неделе пар нет", Font.regularSystemFont(13), ink(DIM));
+  }
+  shown.forEach((entry, i) => {
+    if (level.rich || !i) {
+      if (hero || i) flex();
+    } else {
+      widget.addSpacer(ROW_GAP);
+    }
+    addNextDay(widget, entry, whenWidth, level.rich, whatWidth, level.lines);
+  });
+
+  const rows = rowsThatFit(free, Math.min(deadlines.length, CONFIG.maxDeadlines), ROW, ROW_GAP);
+  if (rows) {
+    addDivider(widget);
+    flexible = true;
+    deadlines.slice(0, rows).forEach((item, i) => {
+      if (i) widget.addSpacer(ROW_GAP);
+      addDeadline(widget, item, now, whenWidth, i === rows - 1 ? deadlines.length - rows : 0);
+    });
+  }
+  if (!flexible) widget.addSpacer();
 }
 
 function buildWidget(data, family) {
@@ -641,9 +890,15 @@ function buildWidget(data, family) {
     return widget;
   }
 
-  const model = buildModel(data.schedule, data.homework, now);
+  const large = isLarge(family);
+  const state = family === "small" ? null : readState(family, now);
+  const model = buildModel(data.schedule, data.homework, now, state && !large ? state.anchor : null);
   widget.refreshAfterDate = nextRefresh(model, now);
-  const large = family === "large" || family === "extraLarge";
+  if (state) {
+    // Когда выбор устареет, виджет должен сам вернуться к ближайшим парам.
+    const expires = new Date(state.at + STATE_MINUTES * 60000 + 5000);
+    if (expires < widget.refreshAfterDate) widget.refreshAfterDate = expires;
+  }
 
   if (!model.picked) {
     addText(widget, "Пар нет", Font.semiboldSystemFont(15), ink());
@@ -651,8 +906,7 @@ function buildWidget(data, family) {
     const lines = wrapLines(hint, size.width, SMALL, 2).length;
     addWrapped(widget, hint, Font.regularSystemFont(SMALL), SMALL, ink(DIM), size.width, 2);
     const free = size.height - lineHeight(15) - lines * lineHeight(SMALL);
-    const filled = family !== "small"
-      && addSections(widget, data, model, now, free, DENSITY.regular.when, large, size.width);
+    const filled = family !== "small" && addSections(widget, data, model, now, free, DENSITY.regular.when);
     if (!filled) widget.addSpacer();
     return widget;
   }
@@ -662,34 +916,49 @@ function buildWidget(data, family) {
     return widget;
   }
 
-  // В среднем виджете прошедшие пары не занимают место, в большом остаются приглушёнными.
-  const blocks = large ? model.blocks : model.blocks.filter((b) => b.state !== "ended");
-  const headerSize = large ? 15 : 13;
-  const headerGapFor = (density) => (large ? 10 : density === "roomy" ? 8 : 6);
-  const roomyLimit = large ? 3 : 1;
-  const regularLimit = large ? 6 : 2;
-  const start = blocks.length <= roomyLimit ? 0 : blocks.length <= regularLimit ? 1 : 2;
+  if (large) {
+    buildWeek(widget, data, now, size, state ? state.anchor : null);
+    return widget;
+  }
+
+  // Прошедшие пары не занимают место, пока день не выбран кнопками.
+  const blocks = state ? model.blocks : model.blocks.filter((b) => b.state !== "ended");
+  const headerSize = 13;
+  const headerGapFor = (density) => (density === "roomy" ? 8 : 6);
+  const start = blocks.length <= 1 ? 0 : blocks.length <= 2 ? 1 : 2;
   // Если из-за крупных блоков не остаётся места хотя бы на один дедлайн, блоки ужимаются.
   let plan = null;
   for (const density of ["roomy", "regular", "tight"].slice(start)) {
-    plan = planBlocks(blocks, density, large, size, lineHeight(headerSize) + headerGapFor(density));
+    plan = planBlocks(blocks, density, size, NAV + headerGapFor(density));
     const fits = plan.shown.length === blocks.length;
     if (fits && (!model.deadlines.length || rowsThatFit(plan.free, 1, ROW, ROW_GAP))) break;
   }
   const d = DENSITY[plan.density];
   const hidden = blocks.length - plan.shown.length;
+  const day = model.picked.day;
+  const date = `${day.getDate()} ${MONTHS_FULL[day.getMonth()]}`;
+  const near = Math.abs(model.picked.offset) <= 1;
+  // При листании дата переезжает в заголовок: справа место занимает кнопка «сегодня».
+  const title = state && !near ? `${capitalize(WEEKDAYS[day.getDay()])}, ${date}` : dayTitle(day, model.picked.offset);
   const aside = [
     hidden ? `ещё ${hidden} ${pairsWord(hidden)}` : "",
-    data.stale ? "нет сети" : `${model.picked.day.getDate()} ${MONTHS_FULL[model.picked.day.getMonth()]}`,
+    data.stale ? "нет сети" : state ? "" : date,
   ].filter(Boolean).join(", ");
+  const days = lessonDays(data.schedule);
+  const nav = {
+    family: "medium",
+    navigated: !!state,
+    prev: days.some((d) => d < model.picked.iso),
+    next: days.some((d) => d > model.picked.iso),
+  };
 
-  addHeader(widget, dayTitle(model.picked.day, model.picked.offset), aside, headerSize);
+  addNav(widget, title, aside, headerSize, nav);
   widget.addSpacer(headerGapFor(plan.density));
   plan.shown.forEach((block, i) => {
     if (i) widget.addSpacer();
-    addBlock(widget, block, plan.density, large, size.width);
+    addBlock(widget, block, plan.density, false, size.width);
   });
-  const filled = addSections(widget, data, model, now, plan.free, d.when, large, size.width);
+  const filled = addSections(widget, data, model, now, plan.free, d.when);
   if (!filled && plan.shown.length < 2) widget.addSpacer();
   return widget;
 }
@@ -729,7 +998,7 @@ function addPairRow(table, block, building) {
   const time = block.end ? `${block.begin}–${block.end}` : block.begin;
   const kind = kindOf(block.kindOfWork);
   const count = block.count > 1 ? `${block.count} ${pairsWord(block.count)}` : "";
-  const place = [roomLabel(block.auditorium), building].filter(Boolean).join(", ");
+  const place = [roomsLabel(block.rooms), building].filter(Boolean).join(", ");
   const parts = [time, kind ? kind.full : "", count, place];
   addTableRow(table, block.discipline, parts.filter(Boolean).join(" · "));
 }
@@ -783,13 +1052,17 @@ async function presentDay(data, iso, begin) {
 }
 
 // ───────────── Запуск ─────────────
-const data = await loadData();
+const action = args.widgetAction;
+const [actionFamily, actionId] = action && action.id ? String(action.id).split(":") : [];
+const family = config.widgetFamily || actionFamily || "large";
+// После нажатия кнопки и пока выбор не сброшен, данные берутся из кэша: виджет отвечает сразу.
+const data = await loadData(!!action || !!readState(family, new Date()));
 const query = args.queryParameters || {};
 
 if (!config.runsInWidget && data && query.date) {
   await presentDay(data, query.date, query.begin);
 } else {
-  const family = config.widgetFamily || "large";
+  if (actionId && data) applyAction(actionId, actionFamily, data.schedule, new Date());
   const widget = buildWidget(data, family);
   if (config.runsInWidget) {
     Script.setWidget(widget);
