@@ -61,15 +61,21 @@ async function loadJson(name) {
   return await request.loadJSON();
 }
 
-// cacheFirst — нажатие кнопки в виджете: отвечать надо сразу, без сети.
+// Сеть — самое медленное в перерисовке. Виджет обходится без неё, если нажата кнопка
+// (cacheFirst) или данные скачаны меньше CACHE_MINUTES назад. В приложении качает всегда.
+const CACHE_MINUTES = 10;
+
 async function loadData(cacheFirst) {
   const fm = FileManager.local();
   const cachePath = fm.joinPath(fm.documentsDirectory(), CACHE_FILE);
-  if (cacheFirst) {
-    try {
-      const cached = JSON.parse(fm.readString(cachePath));
-      return { schedule: cached.schedule, homework: cached.homework, stale: false };
-    } catch (e) {}
+  let cached = null;
+  try {
+    cached = JSON.parse(fm.readString(cachePath));
+    if (!Array.isArray(cached.schedule)) cached = null;
+  } catch (e) {}
+  const fresh = cached && cached.savedAt && Date.now() - cached.savedAt < CACHE_MINUTES * 60000;
+  if (cached && (cacheFirst || (fresh && config.runsInWidget))) {
+    return { schedule: cached.schedule, homework: cached.homework || [], stale: false };
   }
   try {
     const schedule = await loadJson("schedule.json");
@@ -80,15 +86,11 @@ async function loadData(cacheFirst) {
       const loaded = await loadJson("homework.json");
       if (Array.isArray(loaded)) homework = loaded;
     } catch (e) {}
-    fm.writeString(cachePath, JSON.stringify({ schedule, homework }));
+    fm.writeString(cachePath, JSON.stringify({ schedule, homework, savedAt: Date.now() }));
     return { schedule, homework, stale: false };
   } catch (e) {
-    try {
-      const cached = JSON.parse(fm.readString(cachePath));
-      return { schedule: cached.schedule, homework: cached.homework, stale: true };
-    } catch (e2) {
-      return null;
-    }
+    if (!cached) return null;
+    return { schedule: cached.schedule, homework: cached.homework || [], stale: true };
   }
 }
 
@@ -135,7 +137,8 @@ function pickDay(schedule, now) {
 }
 
 // Параллельные подгруппы одного занятия — это один слот с несколькими аудиториями.
-// Одинаковые слоты подряд склеиваются в один блок «18:55 до 22:00».
+// Слоты одного предмета в одной аудитории подряд склеиваются в блок «18:55 до 22:00»,
+// даже если виды разные: семинар и следом «Семинар+зачет» — один блок с двумя метками.
 function mergeLessons(lessons) {
   const slots = [];
   for (const lesson of lessons) {
@@ -161,37 +164,65 @@ function mergeLessons(lessons) {
   for (const slot of slots) {
     const prev = blocks.find((block) => {
       if (!block.end || normalize(block.discipline) !== normalize(slot.discipline)) return false;
-      if (block.kindOfWork !== slot.kindOfWork || block.rooms.join() !== slot.rooms.join()) return false;
+      if (block.rooms.join() !== slot.rooms.join()) return false;
       const gap = minutes(slot.begin) - minutes(block.end);
       return gap >= 0 && gap <= 20;
     });
     if (prev) {
       prev.end = slot.end;
       prev.count++;
+      if (!prev.kinds.includes(slot.kindOfWork)) prev.kinds.push(slot.kindOfWork);
     } else {
-      blocks.push({ ...slot, count: 1, state: "upcoming", items: [] });
+      const { kindOfWork, ...rest } = slot;
+      blocks.push({ ...rest, kinds: [kindOfWork], count: 1, state: "upcoming", items: [] });
     }
   }
   return blocks;
 }
 
 // Вид занятия: часть названия из РУЗ, подпись, короткая подпись, стиль метки.
+// Порядок важен, как и в ruz_schedule.py: «Семинар+зачет» — это зачёт, «Консультации
+// перед экзаменом» — консультация, «Повторная аттестация (экзамен)» — пересдача.
 const KINDS = [
-  ["консультац", "консультация", "конс", "plain"],
+  ["консультац", "консультация", "конс", "prep"],
+  ["пересдач", "пересдача", "пер", "graded"],
+  ["повторн", "пересдача", "пер", "graded"],
+  ["государствен", "госэкзамен", "гос", "graded"],
   ["экзамен", "экзамен", "экз", "graded"],
   ["зачет", "зачёт", "зач", "graded"],
+  ["защит", "защита", "защ", "graded"],
+  ["аттестац", "аттестация", "атт", "graded"],
+  ["контрольн", "контрольная", "кр", "graded"],
+  ["коллоквиум", "коллоквиум", "кол", "graded"],
+  ["тест", "тест", "тест", "graded"],
+  ["курсов", "курсовая", "курс", "plain"],
   ["лекци", "лекция", "лек", "listen"],
   ["лаборатор", "лабораторная", "лаб", "plain"],
   ["семинар", "семинар", "сем", "plain"],
   ["практич", "семинар", "сем", "plain"],
+  ["практик", "практика", "прак", "plain"],
+  ["факультатив", "факультатив", "фак", "plain"],
+  ["мероприят", "мероприятие", "мер", "plain"],
+  ["самостоятельн", "самост. работа", "сам", "plain"],
 ];
+// Чем больше, тем важнее: в тесной строке помещается только одна метка.
+const KIND_RANK = { graded: 3, prep: 2, listen: 1, plain: 0 };
 
+// Незнакомый вид не теряется: показывается его название из РУЗ, сокращённое по длине.
 function kindOf(kindOfWork) {
   const k = normalize(kindOfWork);
   const found = KINDS.find(([part]) => k.includes(part));
   if (found) return { full: found[1], short: found[2], style: found[3] };
-  return k ? { full: k.slice(0, 14), short: k.slice(0, 3), style: "plain" } : null;
+  return k ? { full: k.slice(0, 14).trim(), short: k.slice(0, 3), style: "plain" } : null;
 }
+
+// Виды блока без повторов: «Практические занятия» и «Семинар» дают одну метку.
+function kindsOf(kinds) {
+  const seen = new Set();
+  return kinds.map(kindOf).filter((kind) => kind && !seen.has(kind.full) && seen.add(kind.full));
+}
+
+const topKind = (kinds) => kindsOf(kinds).sort((a, b) => KIND_RANK[b.style] - KIND_RANK[a.style])[0] || null;
 
 function pairsWord(n) {
   if (n % 10 === 1 && n % 100 !== 11) return "пара";
@@ -474,11 +505,10 @@ function addRow(parent, whenWidth, text, font, color, url) {
   return rest;
 }
 
-// Метка вида занятия: контур у лекции, заливка у семинара, акцент у экзамена и зачёта.
+// Метка вида занятия: контур у лекции, заливка у семинара, акцентная заливка у зачёта,
+// экзамена и прочего на оценку, акцентный контур у консультации.
 // В тонированном режиме цвета нет, поэтому отличия ещё и в форме, и в яркости.
-function addKind(parent, kindOfWork, short, faded) {
-  const kind = kindOf(kindOfWork);
-  if (!kind) return false;
+function addPill(parent, kind, short, faded) {
   const fade = faded ? 0.5 : 1;
   const pill = parent.addStack();
   pill.cornerRadius = 5;
@@ -488,6 +518,10 @@ function addKind(parent, kindOfWork, short, faded) {
   if (kind.style === "graded") {
     pill.backgroundColor = accent(0.26 * fade);
     color = accent(fade);
+  } else if (kind.style === "prep") {
+    pill.borderWidth = 1;
+    pill.borderColor = accent(0.6 * fade);
+    color = accent(fade);
   } else if (kind.style === "listen") {
     pill.borderWidth = 1;
     pill.borderColor = ink(0.36 * fade);
@@ -495,7 +529,16 @@ function addKind(parent, kindOfWork, short, faded) {
     pill.backgroundColor = ink(0.13 * fade);
   }
   addText(pill, short ? kind.short : kind.full, Font.mediumSystemFont(11), color);
-  return true;
+}
+
+// Метки всех видов блока. В тесной строке (short) — одна, самая важная.
+function addKinds(parent, kinds, short, faded) {
+  const list = short ? [topKind(kinds)].filter(Boolean) : kindsOf(kinds);
+  list.forEach((kind, i) => {
+    if (i) parent.addSpacer(4);
+    addPill(parent, kind, short, faded);
+  });
+  return list.length > 0;
 }
 
 function blockHeight(block, density, withNotes, width) {
@@ -519,7 +562,7 @@ function addBlock(parent, block, density, withNotes, width) {
 
   if (density === "tight") {
     const rest = addRow(parent, d.when, block.begin, timeFont(d.time), running ? soft : main, url);
-    if (addKind(rest, block.kindOfWork, true, ended)) rest.addSpacer(6);
+    if (addKinds(rest, block.kinds, true, ended)) rest.addSpacer(6);
     addText(rest, block.discipline, Font.semiboldSystemFont(d.subject), main).minimumScaleFactor = 0.8;
     rest.addSpacer();
     if (block.items.length) {
@@ -547,7 +590,7 @@ function addBlock(parent, block, density, withNotes, width) {
 
   const meta = what.addStack();
   meta.centerAlignContent();
-  if (addKind(meta, block.kindOfWork, false, ended)) meta.addSpacer(6);
+  if (addKinds(meta, block.kinds, false, ended)) meta.addSpacer(6);
   if (block.items.length && !withNotes) {
     const more = block.items.length > 1 ? `, ещё ${block.items.length - 1}` : "";
     addText(meta, itemNote(block.items[0]) + more, Font.mediumSystemFont(SMALL), mark);
@@ -598,8 +641,10 @@ function addNav(widget, title, aside, size, nav) {
   addNavButton(bar, "›", `${nav.family}:next`, "Вперёд", nav.next);
 }
 
-function addDivider(widget) {
-  widget.addSpacer();
+// Линия перед секцией. Отступ над ней гибкий, если не задан gap.
+function addDivider(widget, gap) {
+  if (gap) widget.addSpacer(gap);
+  else widget.addSpacer();
   const line = widget.addStack();
   line.size = new Size(0, 1);
   line.backgroundColor = ink(0.16);
@@ -618,36 +663,57 @@ function addDeadline(widget, item, now, whenWidth, hiddenCount) {
   if (hiddenCount) addText(rest, `ещё ${hiddenCount}`, Font.regularSystemFont(SMALL), ink(FAINT));
 }
 
-// Высота дня в подробном виде: название предмета переносится на вторую строку.
-function nextDayHeight(next, whatWidth, maxLines) {
-  const lines = wrapLines(next.blocks[0].discipline, whatWidth, 13, maxLines || 2).length;
-  return Math.max(lineHeight(SMALL) + lineHeight(13), lines * lineHeight(13) + BADGE);
+const dayLabel = (day, withMonth) =>
+  `${WEEKDAYS[day.getDay()]} ${day.getDate()}${withMonth ? ` ${MONTHS[day.getMonth()]}` : ""}`;
+const dueMark = (block) => (block.items[0].kind === "control" ? "кр" : "дз");
+const LINE = Math.max(ROW, BADGE);
+
+// Высота дня в списке недели. level = { rich, lines }: первая пара подробно
+// (название в одну или две строки) либо всё строками.
+function dayEntryHeight(entry, whatWidth, level) {
+  const extra = (entry.blocks.length - 1) * (LINE + ROW_GAP);
+  if (!level.rich) return LINE + extra;
+  const lines = wrapLines(entry.blocks[0].discipline, whatWidth, 13, level.lines).length;
+  return Math.max(lineHeight(SMALL) + lineHeight(13), lines * lineHeight(13) + BADGE) + extra;
 }
 
-// День из списка: подробно (неделя в большом виджете) или в одну строку (средний).
-function addNextDay(widget, next, whenWidth, rich, whatWidth, maxLines) {
-  const { day, blocks } = next;
-  const first = blocks[0];
-  const month = whenWidth > 70 ? ` ${MONTHS[day.getMonth()]}` : "";
-  const date = `${WEEKDAYS[day.getDay()]} ${day.getDate()}${month}`;
-  const url = tapUrl(isoDate(day));
-  const more = blocks.length > 1 ? `и ещё ${blocks.length - 1}` : "";
-
-  if (!rich) {
-    const rest = addRow(widget, whenWidth, date, Font.mediumSystemFont(SMALL), ink(DIM), url);
-    addText(rest, first.begin, timeFont(SMALL), ink());
+// Пара одной строкой. В сжатом виде (compact) слева дата, время уходит в строку;
+// иначе слева время, а справа остаётся место под аудиторию.
+function addLessonLine(widget, block, whenWidth, whenText, compact) {
+  const whenFont = compact ? Font.mediumSystemFont(SMALL) : timeFont(13);
+  const rest = addRow(widget, whenWidth, whenText, whenFont, ink(DIM), tapUrl(block.date, block.begin));
+  if (compact) {
+    addText(rest, block.begin, timeFont(SMALL), ink());
     rest.addSpacer(6);
-    if (addKind(rest, first.kindOfWork, true)) rest.addSpacer(6);
-    addText(rest, first.discipline, Font.regularSystemFont(SMALL), ink()).minimumScaleFactor = 0.85;
-    rest.addSpacer();
-    if (more) addText(rest, more, Font.regularSystemFont(SMALL), ink(FAINT));
+  }
+  if (addKinds(rest, block.kinds, true)) rest.addSpacer(6);
+  addText(rest, block.discipline, Font.regularSystemFont(SMALL), ink()).minimumScaleFactor = 0.85;
+  rest.addSpacer();
+  if (block.items.length) addText(rest, dueMark(block), Font.mediumSystemFont(SMALL), accent());
+  const room = compact ? "" : roomsLabel(block.rooms);
+  if (room) {
+    if (block.items.length) rest.addSpacer(6);
+    addText(rest, room, Font.mediumSystemFont(SMALL), ink(DIM));
+  }
+}
+
+// День в списке недели: показываются все его пары, ни одна не прячется за «и ещё».
+function addDayEntry(widget, entry, whenWidth, whatWidth, level) {
+  const { day, blocks } = entry;
+  const date = dayLabel(day, whenWidth > 70);
+  if (!level.rich) {
+    blocks.forEach((block, i) => {
+      if (i) widget.addSpacer(ROW_GAP);
+      addLessonLine(widget, block, whenWidth, i ? " " : date, true);
+    });
     return;
   }
 
+  const first = blocks[0];
   const row = widget.addStack();
   row.topAlignContent();
   row.spacing = GAP;
-  row.url = url;
+  row.url = tapUrl(first.date, first.begin);
   const addWhenLine = addWhen(row, whenWidth);
   addWhenLine(date, Font.mediumSystemFont(SMALL), ink());
   addWhenLine(first.begin, timeFont(13), ink(DIM));
@@ -655,21 +721,47 @@ function addNextDay(widget, next, whenWidth, rich, whatWidth, maxLines) {
   const what = row.addStack();
   what.layoutVertically();
   // В одну строку названия не ужимаются: иначе соседние дни выходят разного размера.
-  addWrapped(what, first.discipline, Font.semiboldSystemFont(13), 13, ink(), whatWidth, maxLines || 2, maxLines === 1 ? 1 : 0.9);
+  const scale = level.lines === 1 ? 1 : 0.9;
+  addWrapped(what, first.discipline, Font.semiboldSystemFont(13), 13, ink(), whatWidth, level.lines, scale);
   const meta = what.addStack();
   meta.centerAlignContent();
-  if (addKind(meta, first.kindOfWork, false)) meta.addSpacer(6);
-  const pairs = first.count > 1 && first.rooms.length < 2 ? `${first.count} ${pairsWord(first.count)}` : "";
-  const count = more || pairs;
-  if (count) addText(meta, count, Font.regularSystemFont(SMALL), ink(DIM));
+  if (addKinds(meta, first.kinds, false)) meta.addSpacer(6);
+  if (first.count > 1 && first.rooms.length < 2) {
+    addText(meta, `${first.count} ${pairsWord(first.count)}`, Font.regularSystemFont(SMALL), ink(DIM));
+  }
   meta.addSpacer();
-  const due = blocks.map((b) => (b.items || [])[0]).find(Boolean);
-  if (due) {
-    addText(meta, due.kind === "control" ? "кр" : "дз", Font.mediumSystemFont(SMALL), accent());
+  if (first.items.length) {
+    addText(meta, dueMark(first), Font.mediumSystemFont(SMALL), accent());
     meta.addSpacer(6);
   }
   const room = roomsLabel(first.rooms);
   if (room) addText(meta, room, Font.mediumSystemFont(SMALL), ink(DIM));
+
+  for (const block of blocks.slice(1)) {
+    widget.addSpacer(ROW_GAP);
+    addLessonLine(widget, block, whenWidth, block.begin, false);
+  }
+}
+
+// Следующий день одной строкой (средний виджет): места хватает только на первую пару.
+// Зачёт, экзамен или консультация среди остальных пар выносятся меткой вправо.
+function addNextDay(widget, next, whenWidth) {
+  const { day, blocks } = next;
+  const first = blocks[0];
+  const date = dayLabel(day, whenWidth > 70);
+  const rest = addRow(widget, whenWidth, date, Font.mediumSystemFont(SMALL), ink(DIM), tapUrl(isoDate(day)));
+  addText(rest, first.begin, timeFont(SMALL), ink());
+  rest.addSpacer(6);
+  if (addKinds(rest, first.kinds, true)) rest.addSpacer(6);
+  addText(rest, first.discipline, Font.regularSystemFont(SMALL), ink()).minimumScaleFactor = 0.85;
+  rest.addSpacer();
+  const shown = topKind(first.kinds);
+  const hidden = topKind(blocks.slice(1).flatMap((block) => block.kinds));
+  if (hidden && KIND_RANK[hidden.style] >= KIND_RANK.prep && (!shown || shown.full !== hidden.full)) {
+    addPill(rest, hidden, true);
+  } else if (blocks.length > 1) {
+    addText(rest, `и ещё ${blocks.length - 1}`, Font.regularSystemFont(SMALL), ink(FAINT));
+  }
 }
 
 // Сколько строк высотой rowHeight с отступом gap поместится в секцию.
@@ -697,7 +789,7 @@ function addSections(widget, data, model, now, free, whenWidth) {
     addDivider(widget);
     days.slice(0, dayRows).forEach((next, i) => {
       if (i) widget.addSpacer(ROW_GAP);
-      addNextDay(widget, next, whenWidth, false);
+      addNextDay(widget, next, whenWidth);
     });
   }
   return deadlineRows + dayRows > 0;
@@ -718,7 +810,7 @@ function buildSmall(widget, model, width) {
   widget.addSpacer();
   const footer = widget.addStack();
   footer.centerAlignContent();
-  if (addKind(footer, block.kindOfWork, true)) footer.addSpacer(6);
+  if (addKinds(footer, block.kinds, true)) footer.addSpacer(6);
   addText(footer, roomsLabel(block.rooms), Font.mediumSystemFont(SMALL), ink(DIM)).minimumScaleFactor = 0.8;
   footer.addSpacer();
   if (block.items.length) {
@@ -815,8 +907,7 @@ function buildWeek(widget, data, now, size, anchor) {
     { rich: true, lines: 1, gap: FLEX },
     { rich: false, lines: 1, gap: ROW_GAP },
   ];
-  const heightOf = (entry, level) =>
-    (level.rich ? nextDayHeight(entry, whatWidth, level.lines) : Math.max(ROW, BADGE)) + level.gap;
+  const heightOf = (entry, level) => dayEntryHeight(entry, whatWidth, level) + level.gap;
   const level = levels.find((l) => entries.reduce((sum, e) => sum + heightOf(e, l), 0) <= free - reserve)
     || levels[2];
   const shown = [];
@@ -827,14 +918,19 @@ function buildWeek(widget, data, now, size, anchor) {
     shown.push(entry);
   }
 
+  const rows = rowsThatFit(free, Math.min(deadlines.length, CONFIG.maxDeadlines), ROW, ROW_GAP);
+  if (rows) free -= SECTION + rows * ROW + (rows - 1) * ROW_GAP;
+  // Гибкие отступы растягивают содержимое на всю высоту. Когда его мало, между блоками
+  // получились бы дыры, поэтому тогда отступы обычные, а пустое место остаётся внизу.
+  const gaps = (hero ? hero.blocks.length - 1 : 0)
+    + shown.filter((entry, i) => (level.rich || !i) && (hero || i)).length
+    + (rows ? 1 : 0);
+  const stretch = gaps > 0 && free / gaps <= 52;
+  const flex = () => (stretch ? widget.addSpacer() : widget.addSpacer(14));
+
   const aside = data.stale ? "нет сети" : weekAside(monday, now);
   addNav(widget, weekTitle(monday), aside, 15, nav);
   widget.addSpacer(10);
-  let flexible = false;
-  const flex = () => {
-    widget.addSpacer();
-    flexible = true;
-  };
   if (hero) {
     addText(widget, dayTitle(hero.picked.day, hero.picked.offset), Font.mediumSystemFont(SMALL), accent());
     widget.addSpacer(4);
@@ -852,19 +948,17 @@ function buildWeek(widget, data, now, size, anchor) {
     } else {
       widget.addSpacer(ROW_GAP);
     }
-    addNextDay(widget, entry, whenWidth, level.rich, whatWidth, level.lines);
+    addDayEntry(widget, entry, whenWidth, whatWidth, level);
   });
 
-  const rows = rowsThatFit(free, Math.min(deadlines.length, CONFIG.maxDeadlines), ROW, ROW_GAP);
   if (rows) {
-    addDivider(widget);
-    flexible = true;
+    addDivider(widget, stretch ? 0 : 14);
     deadlines.slice(0, rows).forEach((item, i) => {
       if (i) widget.addSpacer(ROW_GAP);
       addDeadline(widget, item, now, whenWidth, i === rows - 1 ? deadlines.length - rows : 0);
     });
   }
-  if (!flexible) widget.addSpacer();
+  if (!stretch) widget.addSpacer();
 }
 
 function buildWidget(data, family) {
@@ -996,10 +1090,10 @@ function addItemRow(table, item, now, withSubject) {
 
 function addPairRow(table, block, building) {
   const time = block.end ? `${block.begin}–${block.end}` : block.begin;
-  const kind = kindOf(block.kindOfWork);
+  const kinds = kindsOf(block.kinds).map((kind) => kind.full).join(" + ");
   const count = block.count > 1 ? `${block.count} ${pairsWord(block.count)}` : "";
   const place = [roomsLabel(block.rooms), building].filter(Boolean).join(", ");
-  const parts = [time, kind ? kind.full : "", count, place];
+  const parts = [time, kinds, count, place];
   addTableRow(table, block.discipline, parts.filter(Boolean).join(" · "));
 }
 
