@@ -107,6 +107,7 @@ def paths(tmp_path, monkeypatch):
         "DISCUSSION_JSON": data / "discussion.json",
         "SCHEDULE_JSON": calendars / "schedule.json",
         "HOMEWORK_ICS": calendars / "homework.ics",
+        "HOMEWORK_PUBLIC_JSON": calendars / "homework.json",
     }.items():
         monkeypatch.setattr(config, name, value, raising=False)
     return SimpleNamespace(data=data, calendars=calendars)
