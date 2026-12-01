@@ -12,6 +12,7 @@
 //
 // Что показывает: ближайший день с парами (одинаковые пары подряд склеены в один
 // блок), под ним ближайшие дедлайны, а если осталось место — следующие дни.
+// Тап по паре, дню или дедлайну открывает подробности: пары этого дня и что сдать.
 
 // ───────────── Настройки ─────────────
 const CONFIG = {
@@ -141,6 +142,7 @@ function mergeLessons(lessons) {
     } else {
       blocks.push({
         discipline: lesson.discipline,
+        date: lesson.date,
         kindOfWork: lesson.kindOfWork,
         auditorium: lesson.auditorium,
         begin: lesson.beginLesson,
@@ -154,26 +156,28 @@ function mergeLessons(lessons) {
   return blocks;
 }
 
-function kindLabel(kind) {
-  const k = normalize(kind);
-  if (k.includes("консультац")) return "консультация";
-  if (k.includes("экзамен")) return "экзамен";
-  if (k.includes("зачет")) return "зачёт";
-  if (k.includes("лекци")) return "лекция";
-  if (k.includes("лаборатор")) return "лабораторная";
-  if (k.includes("семинар") || k.includes("практич")) return "семинар";
-  return k;
+// Вид занятия: часть названия из РУЗ, подпись, короткая подпись, стиль метки.
+const KINDS = [
+  ["консультац", "консультация", "конс", "plain"],
+  ["экзамен", "экзамен", "экз", "graded"],
+  ["зачет", "зачёт", "зач", "graded"],
+  ["лекци", "лекция", "лек", "listen"],
+  ["лаборатор", "лабораторная", "лаб", "plain"],
+  ["семинар", "семинар", "сем", "plain"],
+  ["практич", "семинар", "сем", "plain"],
+];
+
+function kindOf(kindOfWork) {
+  const k = normalize(kindOfWork);
+  const found = KINDS.find(([part]) => k.includes(part));
+  if (found) return { full: found[1], short: found[2], style: found[3] };
+  return k ? { full: k.slice(0, 14), short: k.slice(0, 3), style: "plain" } : null;
 }
 
 function pairsWord(n) {
   if (n % 10 === 1 && n % 100 !== 11) return "пара";
   if ([2, 3, 4].includes(n % 10) && ![12, 13, 14].includes(n % 100)) return "пары";
   return "пар";
-}
-
-function kindText(block) {
-  const count = block.count > 1 ? `${block.count} ${pairsWord(block.count)}` : "";
-  return [kindLabel(block.kindOfWork), count].filter(Boolean).join(", ");
 }
 
 // «В4/ауд.3410(кк)» → «В4/3410»
@@ -262,24 +266,24 @@ function nextRefresh(model, now) {
 }
 
 // ───────────── Отрисовка ─────────────
-// Размеры самых маленьких виджетов современных айфонов: вёрстка считается под них,
-// на экранах крупнее остаётся запас.
-const HEIGHT = { medium: 155, large: 345 };
 const PAD = { v: 14, h: 16 };
 const GAP = 10;
 const SMALL = 12;
 const ROW = 14.4;
 const ROW_GAP = 3;
-const SECTION = 13;
-const INNER_GAP = 7;
+// Гибкий отступ не сжимается меньше этого; лишнее место делится между ними поровну,
+// поэтому содержимое растягивается на всю высоту виджета.
+const FLEX = 8;
+const SECTION = FLEX + 7;
+const BADGE = 15.2;
 const DIM = 0.62;
 const FAINT = 0.36;
 
 // Слева колонка «когда», справа «что». Ширина колонки общая для пар, дедлайнов и дней.
 const DENSITY = {
-  roomy: { when: 86, time: 32, subject: 15, lines: 2, gap: 10 },
-  regular: { when: 56, time: 16, subject: 14, lines: 1, gap: 6 },
-  tight: { when: 56, time: 15, subject: 13, lines: 1, gap: 5 },
+  roomy: { when: 92, time: 30, subject: 15, lines: 2 },
+  regular: { when: 60, time: 16, subject: 14, lines: 1 },
+  tight: { when: 60, time: 15, subject: 13, lines: 1 },
 };
 
 const lineHeight = (size) => size * 1.2;
@@ -287,24 +291,63 @@ const ink = (alpha) => new Color(CONFIG.theme.ink, alpha === undefined ? 1 : alp
 const accent = (alpha) => new Color(CONFIG.theme.accent, alpha === undefined ? 1 : alpha);
 const timeFont = (size) => (CONFIG.timeFont ? new Font(CONFIG.timeFont, size) : Font.boldRoundedSystemFont(size));
 
-function addText(parent, text, font, color, lines) {
+// Scriptable не сообщает размер виджета, поэтому он берётся по ширине экрана из
+// известных размеров. Для незнакомых экранов подходит ближайший меньший: остаток
+// разойдётся по гибким отступам.
+const WIDGET_SIZES = [
+  // ширина экрана от, сторона малого, ширина остальных, высота среднего, высота большого
+  [428, 170, 364, 170, 382],
+  [414, 157, 348, 157, 351],
+  [390, 158, 338, 158, 354],
+  [375, 155, 329, 155, 345],
+  [0, 141, 292, 141, 311],
+];
+
+function contentSize(family) {
+  const screen = Device.screenSize();
+  const side = Device.isPad() ? 375 : Math.min(screen.width, screen.height);
+  const [, small, wide, medium, large] = WIDGET_SIZES.find(([from]) => side >= from);
+  const width = family === "small" ? small : wide;
+  const height = family === "large" || family === "extraLarge" ? large : family === "small" ? small : medium;
+  return { width: width - 2 * PAD.h, height: height - 2 * PAD.v };
+}
+
+function addText(parent, text, font, color) {
   const t = parent.addText(text);
   t.font = font;
   t.textColor = color;
-  t.lineLimit = lines || 1;
+  t.lineLimit = 1;
   return t;
 }
 
-// Строка в одну линию: колонка «когда» и содержимое, которое занимает остаток ширины.
-function addRow(parent, whenWidth, text, font, color) {
-  const row = parent.addStack();
-  row.centerAlignContent();
-  row.spacing = GAP;
-  addWhen(row, whenWidth)(text, font, color);
-  const rest = row.addStack();
-  rest.centerAlignContent();
-  rest.spacing = INNER_GAP;
-  return rest;
+// Перенос по словам своими силами: автоматический в стеках не срабатывает.
+// Последняя строка забирает остаток, система её ужмёт или обрежет.
+function wrapLines(text, width, fontSize, maxLines) {
+  const perLine = Math.max(8, Math.floor(width / (fontSize * 0.55)));
+  const lines = [];
+  let line = "";
+  for (const word of text.split(" ")) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (line && candidate.length > perLine && lines.length < maxLines - 1) {
+      lines.push(line);
+      line = word;
+    } else {
+      line = candidate;
+    }
+  }
+  lines.push(line);
+  return lines;
+}
+
+function addWrapped(parent, text, font, size, color, width, maxLines) {
+  for (const line of wrapLines(text, width, size, maxLines)) {
+    addText(parent, line, font, color).minimumScaleFactor = 0.8;
+  }
+}
+
+function tapUrl(date, begin) {
+  const query = `date=${encodeURIComponent(date)}` + (begin ? `&begin=${encodeURIComponent(begin)}` : "");
+  return `${URLScheme.forRunningScript()}?${query}`;
 }
 
 // Колонка фиксированной ширины с текстом, прижатым влево.
@@ -314,21 +357,57 @@ function addWhen(row, width) {
   when.size = new Size(width, 0);
   return (text, font, color) => {
     const line = when.addStack();
-    addText(line, text, font, color);
+    addText(line, text, font, color).minimumScaleFactor = 0.7;
     line.addSpacer();
   };
 }
 
-function blockHeight(block, density, withNotes) {
+// Строка в одну линию: колонка «когда» и содержимое, которое занимает остаток ширины.
+function addRow(parent, whenWidth, text, font, color, url) {
+  const row = parent.addStack();
+  row.centerAlignContent();
+  row.spacing = GAP;
+  if (url) row.url = url;
+  addWhen(row, whenWidth)(text, font, color);
+  const rest = row.addStack();
+  rest.centerAlignContent();
+  return rest;
+}
+
+// Метка вида занятия: контур у лекции, заливка у семинара, акцент у экзамена и зачёта.
+// В тонированном режиме цвета нет, поэтому отличия ещё и в форме, и в яркости.
+function addKind(parent, kindOfWork, short, faded) {
+  const kind = kindOf(kindOfWork);
+  if (!kind) return false;
+  const fade = faded ? 0.5 : 1;
+  const pill = parent.addStack();
+  pill.cornerRadius = 5;
+  pill.setPadding(1, short ? 0 : 5, 1, short ? 0 : 5);
+  if (short) pill.size = new Size(30, 0);
+  let color = ink(0.8 * fade);
+  if (kind.style === "graded") {
+    pill.backgroundColor = accent(0.26 * fade);
+    color = accent(fade);
+  } else if (kind.style === "listen") {
+    pill.borderWidth = 1;
+    pill.borderColor = ink(0.36 * fade);
+  } else {
+    pill.backgroundColor = ink(0.13 * fade);
+  }
+  addText(pill, short ? kind.short : kind.full, Font.mediumSystemFont(11), color);
+  return true;
+}
+
+function blockHeight(block, density, withNotes, width) {
   const d = DENSITY[density];
-  if (density === "tight") return lineHeight(d.time);
-  const subjectLines = d.lines > 1 && block.discipline.length > 24 ? 2 : 1;
+  if (density === "tight") return Math.max(lineHeight(d.time), BADGE);
+  const lines = wrapLines(block.discipline, width - d.when - GAP, d.subject, d.lines).length;
   const notes = withNotes ? block.items.length * lineHeight(SMALL) : 0;
-  const what = subjectLines * lineHeight(d.subject) + lineHeight(SMALL) + notes;
+  const what = lines * lineHeight(d.subject) + BADGE + notes;
   return Math.max(what, lineHeight(d.time) + lineHeight(SMALL));
 }
 
-function addBlock(parent, block, density, withNotes) {
+function addBlock(parent, block, density, withNotes, width) {
   const d = DENSITY[density];
   const ended = block.state === "ended";
   const running = block.state === "now";
@@ -336,13 +415,16 @@ function addBlock(parent, block, density, withNotes) {
   const soft = ink(ended ? FAINT : DIM);
   const mark = accent(ended ? FAINT : 1);
   const room = roomLabel(block.auditorium);
+  const url = tapUrl(block.date, block.begin);
 
   if (density === "tight") {
-    const rest = addRow(parent, d.when, block.begin, timeFont(d.time), running ? soft : main);
+    const rest = addRow(parent, d.when, block.begin, timeFont(d.time), running ? soft : main, url);
+    if (addKind(rest, block.kindOfWork, true, ended)) rest.addSpacer(6);
     addText(rest, block.discipline, Font.semiboldSystemFont(d.subject), main).minimumScaleFactor = 0.8;
     rest.addSpacer();
     if (block.items.length) {
       addText(rest, block.items[0].kind === "control" ? "кр" : "дз", Font.mediumSystemFont(SMALL), mark);
+      rest.addSpacer(6);
     }
     if (room) addText(rest, room, Font.mediumSystemFont(SMALL), soft);
     return;
@@ -351,6 +433,7 @@ function addBlock(parent, block, density, withNotes) {
   const row = parent.addStack();
   row.topAlignContent();
   row.spacing = GAP;
+  row.url = url;
   const addWhenLine = addWhen(row, d.when);
   // Когда пара уже идёт, важнее не начало, а конец.
   addWhenLine(block.begin, timeFont(d.time), running ? soft : main);
@@ -360,19 +443,16 @@ function addBlock(parent, block, density, withNotes) {
 
   const what = row.addStack();
   what.layoutVertically();
-  const subject = addText(what, block.discipline, Font.semiboldSystemFont(d.subject), main, d.lines);
-  subject.minimumScaleFactor = 0.8;
+  addWrapped(what, block.discipline, Font.semiboldSystemFont(d.subject), d.subject, main, width - d.when - GAP, d.lines);
 
   const meta = what.addStack();
-  meta.spacing = INNER_GAP;
+  meta.centerAlignContent();
+  if (addKind(meta, block.kindOfWork, false, ended)) meta.addSpacer(6);
   if (block.items.length && !withNotes) {
     const more = block.items.length > 1 ? `, ещё ${block.items.length - 1}` : "";
     addText(meta, itemNote(block.items[0]) + more, Font.mediumSystemFont(SMALL), mark);
-  } else {
-    const kind = kindLabel(block.kindOfWork);
-    const graded = kind === "экзамен" || kind === "зачёт";
-    const text = kindText(block);
-    if (text) addText(meta, text, Font.regularSystemFont(SMALL), graded ? mark : soft);
+  } else if (block.count > 1) {
+    addText(meta, `${block.count} ${pairsWord(block.count)}`, Font.regularSystemFont(SMALL), soft);
   }
   meta.addSpacer();
   if (room) addText(meta, room, Font.mediumSystemFont(SMALL), main);
@@ -393,7 +473,7 @@ function addHeader(widget, title, aside, size) {
 }
 
 function addDivider(widget) {
-  widget.addSpacer(6);
+  widget.addSpacer();
   const line = widget.addStack();
   line.size = new Size(0, 1);
   line.backgroundColor = ink(0.16);
@@ -404,36 +484,71 @@ function addDivider(widget) {
 function addDeadline(widget, item, now, whenWidth, hiddenCount) {
   const label = deadlineLabel(item, now);
   const color = label.urgent ? accent() : ink(DIM);
-  const rest = addRow(widget, whenWidth, label.text, Font.mediumSystemFont(SMALL), color);
+  const rest = addRow(widget, whenWidth, label.text, Font.mediumSystemFont(SMALL), color, tapUrl(item.deadline));
   addText(rest, itemLead(item), Font.mediumSystemFont(SMALL), ink());
+  rest.addSpacer(7);
   addText(rest, item.subject, Font.regularSystemFont(SMALL), ink(DIM));
   rest.addSpacer();
   if (hiddenCount) addText(rest, `ещё ${hiddenCount}`, Font.regularSystemFont(SMALL), ink(FAINT));
 }
 
-function addNextDay(widget, next, whenWidth) {
-  const { day, blocks } = next;
-  const month = whenWidth > 70 ? ` ${MONTHS[day.getMonth()]}` : "";
-  const date = `${WEEKDAYS[day.getDay()]} ${day.getDate()}${month}`;
-  const rest = addRow(widget, whenWidth, date, Font.mediumSystemFont(SMALL), ink(DIM));
-  addText(rest, blocks[0].begin, timeFont(SMALL), ink());
-  addText(rest, blocks[0].discipline, Font.regularSystemFont(SMALL), ink());
-  rest.addSpacer();
-  const aside = blocks.length > 1 ? `и ещё ${blocks.length - 1}` : roomLabel(blocks[0].auditorium);
-  if (aside) addText(rest, aside, Font.regularSystemFont(SMALL), ink(blocks.length > 1 ? FAINT : DIM));
+// Высота дня в подробном виде: название предмета переносится на вторую строку.
+function nextDayHeight(next, whatWidth) {
+  const lines = wrapLines(next.blocks[0].discipline, whatWidth, 13, 2).length;
+  return Math.max(lineHeight(SMALL) + lineHeight(13), lines * lineHeight(13) + BADGE);
 }
 
-// Дедлайны и следующие дни занимают то место, что осталось после пар.
-function addSections(widget, data, model, now, free, whenWidth) {
-  const fit = (count) => {
-    const rows = Math.min(count, Math.floor((free - SECTION + ROW_GAP) / (ROW + ROW_GAP)));
-    if (rows <= 0) return 0;
-    free -= SECTION + rows * ROW + (rows - 1) * ROW_GAP;
-    return rows;
-  };
+// День из списка «дальше»: в большом виджете подробно, в среднем в одну строку.
+function addNextDay(widget, next, whenWidth, rich, whatWidth) {
+  const { day, blocks } = next;
+  const first = blocks[0];
+  const month = whenWidth > 70 ? ` ${MONTHS[day.getMonth()]}` : "";
+  const date = `${WEEKDAYS[day.getDay()]} ${day.getDate()}${month}`;
+  const url = tapUrl(isoDate(day));
+  const more = blocks.length > 1 ? `и ещё ${blocks.length - 1}` : "";
 
-  const deadlineRows = fit(Math.min(model.deadlines.length, CONFIG.maxDeadlines));
+  if (!rich) {
+    const rest = addRow(widget, whenWidth, date, Font.mediumSystemFont(SMALL), ink(DIM), url);
+    addText(rest, first.begin, timeFont(SMALL), ink());
+    rest.addSpacer(6);
+    if (addKind(rest, first.kindOfWork, true)) rest.addSpacer(6);
+    addText(rest, first.discipline, Font.regularSystemFont(SMALL), ink()).minimumScaleFactor = 0.85;
+    rest.addSpacer();
+    if (more) addText(rest, more, Font.regularSystemFont(SMALL), ink(FAINT));
+    return;
+  }
+
+  const row = widget.addStack();
+  row.topAlignContent();
+  row.spacing = GAP;
+  row.url = url;
+  const addWhenLine = addWhen(row, whenWidth);
+  addWhenLine(date, Font.mediumSystemFont(SMALL), ink());
+  addWhenLine(first.begin, timeFont(13), ink(DIM));
+
+  const what = row.addStack();
+  what.layoutVertically();
+  addWrapped(what, first.discipline, Font.semiboldSystemFont(13), 13, ink(), whatWidth, 2);
+  const meta = what.addStack();
+  meta.centerAlignContent();
+  if (addKind(meta, first.kindOfWork, false)) meta.addSpacer(6);
+  const count = more || (first.count > 1 ? `${first.count} ${pairsWord(first.count)}` : "");
+  if (count) addText(meta, count, Font.regularSystemFont(SMALL), ink(DIM));
+  meta.addSpacer();
+  const room = roomLabel(first.auditorium);
+  if (room) addText(meta, room, Font.mediumSystemFont(SMALL), ink(DIM));
+}
+
+// Сколько строк высотой rowHeight с отступом gap поместится в секцию.
+const rowsThatFit = (free, count, rowHeight, gap) =>
+  Math.max(0, Math.min(count, Math.floor((free - SECTION + gap) / (rowHeight + gap))));
+
+// Дедлайны и следующие дни занимают то место, что осталось после пар.
+// Возвращает true, если хоть одна секция нарисована.
+function addSections(widget, data, model, now, free, whenWidth, large, width) {
+  const deadlineRows = rowsThatFit(free, Math.min(model.deadlines.length, CONFIG.maxDeadlines), ROW, ROW_GAP);
   if (deadlineRows) {
+    free -= SECTION + deadlineRows * ROW + (deadlineRows - 1) * ROW_GAP;
     addDivider(widget);
     model.deadlines.slice(0, deadlineRows).forEach((item, i) => {
       if (i) widget.addSpacer(ROW_GAP);
@@ -444,29 +559,45 @@ function addSections(widget, data, model, now, free, whenWidth) {
 
   const afterOffset = model.picked ? model.picked.offset : -1;
   const days = upcomingDays(data.schedule, now, afterOffset, CONFIG.maxNextDays);
-  const dayRows = fit(days.length);
+  const whatWidth = width - whenWidth - GAP;
+  let richRows = 0;
+  if (large) {
+    let left = free - SECTION;
+    for (const next of days) {
+      const height = nextDayHeight(next, whatWidth) + (richRows ? FLEX : 0);
+      if (height > left) break;
+      left -= height;
+      richRows++;
+    }
+  }
+  const dayRows = richRows || rowsThatFit(free, days.length, Math.max(ROW, BADGE), ROW_GAP);
   if (dayRows) {
     addDivider(widget);
     days.slice(0, dayRows).forEach((next, i) => {
-      if (i) widget.addSpacer(ROW_GAP);
-      addNextDay(widget, next, whenWidth);
+      if (i && richRows) widget.addSpacer();
+      else if (i) widget.addSpacer(ROW_GAP);
+      addNextDay(widget, next, whenWidth, richRows > 0, whatWidth);
     });
   }
+  return deadlineRows + dayRows > 0;
 }
 
-function buildSmall(widget, model) {
+function buildSmall(widget, model, width) {
   const block = model.blocks.find((b) => b.state !== "ended") || model.blocks[0];
   const running = block.state === "now";
   const title = running
     ? block.end ? `Идёт до ${block.end}` : "Идёт сейчас"
     : dayTitle(model.picked.day, model.picked.offset, true);
+  widget.url = tapUrl(block.date, block.begin);
   addText(widget, title, Font.mediumSystemFont(SMALL), running ? accent() : ink(DIM));
   widget.addSpacer(2);
-  addText(widget, block.begin, timeFont(34), ink(running ? DIM : 1));
+  addText(widget, block.begin, timeFont(32), ink(running ? DIM : 1)).minimumScaleFactor = 0.7;
   widget.addSpacer(2);
-  addText(widget, block.discipline, Font.semiboldSystemFont(13), ink(), 3).minimumScaleFactor = 0.85;
+  addWrapped(widget, block.discipline, Font.semiboldSystemFont(13), 13, ink(), width, 3);
   widget.addSpacer();
   const footer = widget.addStack();
+  footer.centerAlignContent();
+  if (addKind(footer, block.kindOfWork, true)) footer.addSpacer(6);
   addText(footer, roomLabel(block.auditorium), Font.mediumSystemFont(SMALL), ink(DIM));
   footer.addSpacer();
   if (block.items.length) {
@@ -474,9 +605,23 @@ function buildSmall(widget, model) {
   }
 }
 
+// Подбирает, сколько блоков и в каком виде помещается по высоте.
+function planBlocks(blocks, density, large, size, headerHeight) {
+  let free = size.height - headerHeight;
+  const shown = [];
+  for (const block of blocks) {
+    const height = blockHeight(block, density, large, size.width) + (shown.length ? FLEX : 0);
+    if (shown.length && height > free) break;
+    shown.push(block);
+    free -= height;
+  }
+  return { density, shown, free };
+}
+
 function buildWidget(data, family) {
   const { theme } = CONFIG;
   const now = new Date();
+  const size = contentSize(family);
   const widget = new ListWidget();
   const gradient = new LinearGradient();
   gradient.colors = [new Color(theme.bgTop), new Color(theme.bgBottom)];
@@ -488,9 +633,10 @@ function buildWidget(data, family) {
   widget.refreshAfterDate = new Date(now.getTime() + CONFIG.refreshMinutes * 60000);
 
   if (!data) {
-    addText(widget, "Расписание не загрузилось", Font.semiboldSystemFont(15), ink(), 2);
+    addWrapped(widget, "Расписание не загрузилось", Font.semiboldSystemFont(15), 15, ink(), size.width, 2);
     widget.addSpacer(4);
-    addText(widget, "Проверьте сеть и baseUrl в настройках скрипта.", Font.regularSystemFont(SMALL), ink(DIM), 3);
+    const hint = "Проверьте сеть и baseUrl в настройках скрипта.";
+    addWrapped(widget, hint, Font.regularSystemFont(SMALL), SMALL, ink(DIM), size.width, 3);
     widget.addSpacer();
     return widget;
   }
@@ -498,72 +644,161 @@ function buildWidget(data, family) {
   const model = buildModel(data.schedule, data.homework, now);
   widget.refreshAfterDate = nextRefresh(model, now);
   const large = family === "large" || family === "extraLarge";
-  let free = HEIGHT[large ? "large" : "medium"] - 2 * PAD.v;
 
   if (!model.picked) {
     addText(widget, "Пар нет", Font.semiboldSystemFont(15), ink());
-    addText(widget, "В ближайшие две недели занятий не найдено.", Font.regularSystemFont(SMALL), ink(DIM), 2);
-    if (family !== "small") {
-      free -= lineHeight(15) + 2 * lineHeight(SMALL);
-      addSections(widget, data, model, now, free, DENSITY.regular.when);
-    }
-    widget.addSpacer();
+    const hint = "В ближайшие две недели занятий не найдено.";
+    const lines = wrapLines(hint, size.width, SMALL, 2).length;
+    addWrapped(widget, hint, Font.regularSystemFont(SMALL), SMALL, ink(DIM), size.width, 2);
+    const free = size.height - lineHeight(15) - lines * lineHeight(SMALL);
+    const filled = family !== "small"
+      && addSections(widget, data, model, now, free, DENSITY.regular.when, large, size.width);
+    if (!filled) widget.addSpacer();
     return widget;
   }
 
   if (family === "small") {
-    buildSmall(widget, model);
+    buildSmall(widget, model, size.width);
     return widget;
   }
 
   // В среднем виджете прошедшие пары не занимают место, в большом остаются приглушёнными.
   const blocks = large ? model.blocks : model.blocks.filter((b) => b.state !== "ended");
+  const headerSize = large ? 15 : 13;
+  const headerGapFor = (density) => (large ? 10 : density === "roomy" ? 8 : 6);
   const roomyLimit = large ? 3 : 1;
   const regularLimit = large ? 6 : 2;
-  const density = blocks.length <= roomyLimit ? "roomy" : blocks.length <= regularLimit ? "regular" : "tight";
-  const d = DENSITY[density];
-  const headerSize = large ? 15 : 13;
-  const headerGap = large ? 10 : 8;
-  free -= lineHeight(headerSize) + headerGap;
-
-  const shown = [];
-  for (const block of blocks) {
-    const height = blockHeight(block, density, large) + (shown.length ? d.gap : 0);
-    if (shown.length && height > free) break;
-    shown.push(block);
-    free -= height;
+  const start = blocks.length <= roomyLimit ? 0 : blocks.length <= regularLimit ? 1 : 2;
+  // Если из-за крупных блоков не остаётся места хотя бы на один дедлайн, блоки ужимаются.
+  let plan = null;
+  for (const density of ["roomy", "regular", "tight"].slice(start)) {
+    plan = planBlocks(blocks, density, large, size, lineHeight(headerSize) + headerGapFor(density));
+    const fits = plan.shown.length === blocks.length;
+    if (fits && (!model.deadlines.length || rowsThatFit(plan.free, 1, ROW, ROW_GAP))) break;
   }
-  const hidden = blocks.length - shown.length;
+  const d = DENSITY[plan.density];
+  const hidden = blocks.length - plan.shown.length;
   const aside = [
     hidden ? `ещё ${hidden} ${pairsWord(hidden)}` : "",
     data.stale ? "нет сети" : `${model.picked.day.getDate()} ${MONTHS_FULL[model.picked.day.getMonth()]}`,
   ].filter(Boolean).join(", ");
 
   addHeader(widget, dayTitle(model.picked.day, model.picked.offset), aside, headerSize);
-  widget.addSpacer(headerGap);
-  shown.forEach((block, i) => {
-    if (i) widget.addSpacer(d.gap);
-    addBlock(widget, block, density, large);
+  widget.addSpacer(headerGapFor(plan.density));
+  plan.shown.forEach((block, i) => {
+    if (i) widget.addSpacer();
+    addBlock(widget, block, plan.density, large, size.width);
   });
-  // В среднем нижние строки прижаты к краю, в большом идут сразу за парами.
-  if (!large) widget.addSpacer();
-  addSections(widget, data, model, now, free, d.when);
-  if (large) widget.addSpacer();
+  const filled = addSections(widget, data, model, now, plan.free, d.when, large, size.width);
+  if (!filled && plan.shown.length < 2) widget.addSpacer();
   return widget;
+}
+
+// ───────────── Подробности по тапу ─────────────
+// Тап по паре, дню или дедлайну открывает Scriptable с параметрами date и begin.
+function addTableRow(table, title, subtitle, options) {
+  const o = options || {};
+  const row = new UITableRow();
+  row.isHeader = !!o.header;
+  const cell = row.addText(title, subtitle || undefined);
+  if (o.dim) cell.titleColor = Color.gray();
+  cell.subtitleColor = Color.gray();
+  const chars = (s) => Math.ceil((s || "").length / 36);
+  row.height = 24 + 22 * Math.max(1, chars(title)) + (subtitle ? 18 * chars(subtitle) : 0);
+  if (o.link) {
+    row.dismissOnSelect = false;
+    row.onSelect = () => Safari.open(o.link);
+  }
+  table.addRow(row);
+}
+
+function addItemRow(table, item, now, withSubject) {
+  const link = ((item.description || "").match(/https?:\/\/\S+/) || [])[0];
+  const text = cleanText(item.description);
+  const title = item.kind === "control" ? `Контрольная${text ? `: ${text}` : ""}` : `ДЗ: ${text || "без описания"}`;
+  const parts = [
+    withSubject ? item.subject : "",
+    deadlineLabel(item, now).text,
+    item.start ? `в ${item.start}` : "",
+    link ? "нажмите, чтобы открыть ссылку" : "",
+  ];
+  addTableRow(table, title, parts.filter(Boolean).join(" · "), { link });
+}
+
+function addPairRow(table, block, building) {
+  const time = block.end ? `${block.begin}–${block.end}` : block.begin;
+  const kind = kindOf(block.kindOfWork);
+  const count = block.count > 1 ? `${block.count} ${pairsWord(block.count)}` : "";
+  const place = [roomLabel(block.auditorium), building].filter(Boolean).join(", ");
+  const parts = [time, kind ? kind.full : "", count, place];
+  addTableRow(table, block.discipline, parts.filter(Boolean).join(" · "));
+}
+
+async function presentDay(data, iso, begin) {
+  const now = new Date();
+  const day = parseIso(iso);
+  const lessons = lessonsOn(data.schedule, iso);
+  const blocks = mergeLessons(lessons);
+  const due = data.homework.filter((h) => h.deadline === iso);
+  const focused = blocks.find((b) => b.begin === begin);
+  const others = blocks.filter((b) => b !== focused);
+  // Выбранная пара первой забирает всё, что задано по её предмету на этот день.
+  const used = new Set();
+  for (const block of focused ? [focused, ...others] : others) {
+    block.items = due.filter((h) => !used.has(h) && sameSubject(h.subject, block.discipline));
+    block.items.forEach((h) => used.add(h));
+  }
+  const buildingOf = (block) => (lessons.find((l) => l.beginLesson === block.begin) || {}).building;
+
+  const table = new UITable();
+  table.showSeparators = true;
+  const title = capitalize(`${WEEKDAYS_FULL[day.getDay()]}, ${day.getDate()} ${MONTHS_FULL[day.getMonth()]}`);
+  addTableRow(table, title, "", { header: true });
+
+  if (focused) {
+    addPairRow(table, focused, buildingOf(focused));
+    focused.items.forEach((item) => addItemRow(table, item, now));
+    if (!focused.items.length) addTableRow(table, "К этой паре ничего не задано", "", { dim: true });
+    const later = data.homework
+      .filter((h) => h.deadline > iso && sameSubject(h.subject, focused.discipline))
+      .sort((a, b) => a.deadline.localeCompare(b.deadline));
+    if (later.length) addTableRow(table, "Дальше по этому предмету", "", { header: true });
+    later.forEach((item) => addItemRow(table, item, now));
+  }
+
+  if (others.length) {
+    if (focused) addTableRow(table, "Ещё в этот день", "", { header: true });
+    for (const block of others) {
+      addPairRow(table, block, buildingOf(block));
+      block.items.forEach((item) => addItemRow(table, item, now));
+    }
+  }
+
+  const loose = due.filter((h) => !used.has(h));
+  if (loose.length) addTableRow(table, "Сдать в этот день", "", { header: true });
+  loose.forEach((item) => addItemRow(table, item, now, true));
+  if (!blocks.length && !due.length) addTableRow(table, "На этот день ничего нет", "", { dim: true });
+
+  await table.present(false);
 }
 
 // ───────────── Запуск ─────────────
 const data = await loadData();
-const family = config.widgetFamily || "large";
-const widget = buildWidget(data, family);
+const query = args.queryParameters || {};
 
-if (config.runsInWidget) {
-  Script.setWidget(widget);
-} else if (family === "large") {
-  await widget.presentLarge();
-} else if (family === "small") {
-  await widget.presentSmall();
+if (!config.runsInWidget && data && query.date) {
+  await presentDay(data, query.date, query.begin);
 } else {
-  await widget.presentMedium();
+  const family = config.widgetFamily || "large";
+  const widget = buildWidget(data, family);
+  if (config.runsInWidget) {
+    Script.setWidget(widget);
+  } else if (family === "large") {
+    await widget.presentLarge();
+  } else if (family === "small") {
+    await widget.presentSmall();
+  } else {
+    await widget.presentMedium();
+  }
 }
 Script.complete();
